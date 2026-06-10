@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+psycopg2-binary
+python-telegram-bot
+requests
+streamlit
+pandas
+httpx
+python-dotenv
+starlette

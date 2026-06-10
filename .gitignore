@@ -1,0 +1,12 @@
+venv
+logs
+.env*
+.txt*
+__pycache__
+*.pyc
+*.Identifier
+README_AUTH_DB.md
+README_AUTH_DB.md.*
+*_db.py
+mcp_cust_billing.py
+cust_billing.py
