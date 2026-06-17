@@ -10,3 +10,7 @@ README_AUTH_DB.md.*
 *_db.py
 mcp_cust_billing.py
 cust_billing.py
+
+_model.pkl
+mcp_predictions.csv
+model_testing.py

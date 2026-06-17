@@ -2,24 +2,34 @@
 MCP Server: cust_billing_dbt
 Database: cust_billing_dbt (PostgreSQL)
 Tables: MCP_CUSTOMER, MCP_CUST_COLL, MCP_INVOICES, MCP_PAYMENT,
-        MCP_RCHG, MCP_OFFER_CHARGE, mcp_cdr_details
-Purpose: Customer billing, collections, invoices, payments, recharge, offer charges, CDR
+        MCP_RCHG, MCP_OFFER_CHARGE, mcp_cdr_details, mcp_churn_predictions
+Purpose: Customer billing, collections, invoices, payments, recharge,
+         offer charges, CDR, and churn predictions.
 Port: 7861
-
+ 
 Join keys:
-  - account_no_masked  → joins all billing tables to MCP_CUSTOMER
-  - subscriber_no_masked → joins MCP_RCHG, MCP_OFFER_CHARGE, mcp_cdr_details to MCP_SUBSCRIBERS (main_dbt)
-
+  - account_no_masked     → joins all billing tables to MCP_CUSTOMER
+  - subscriber_no_masked  → joins MCP_RCHG, MCP_OFFER_CHARGE,
+                            mcp_cdr_details, mcp_churn_predictions
+                            to MCP_SUBSCRIBERS (main_dbt)
+ 
 FIXES APPLIED (vs original):
-  - execute_sql: sql parameter type changed from dict to str (was causing Pydantic validation failure)
-  - get_customer_count: 'if account_status:' changed to 'if account_status is not None:'
-    (0 is a valid account_status meaning Active/Current; truthiness check skipped the filter)
+  - execute_sql: sql parameter type changed from dict to str
+    (was causing Pydantic validation failure)
+  - get_customer_count: 'if account_status:' changed to
+    'if account_status is not None:'
+    (0 is a valid account_status meaning Active/Current;
+    truthiness check skipped the filter)
   - get_customers: same fix as above
+  - FDW user mapping: credentials now sourced from env vars
+  - schema resource: mcp_churn_predictions table added
 """
 
+import datetime
 import json
-import re
 import os
+import re
+ 
 import psycopg2
 import psycopg2.extras
 from fastmcp import FastMCP
@@ -32,7 +42,8 @@ mcp = FastMCP(
         "Provides access to the cust_billing_dbt database. "
         "Tables: MCP_CUSTOMER (master accounts), MCP_CUST_COLL (collections), "
         "MCP_INVOICES (invoices), MCP_PAYMENT (payments), MCP_RCHG (recharge history), "
-        "MCP_OFFER_CHARGE (plan/offer charges), mcp_cdr_details (call detail records). "
+        "MCP_OFFER_CHARGE (plan/offer charges), mcp_cdr_details (call detail records), "
+        "mcp_churn_predictions (ML churn model output). "
         "Primary join key across all billing tables is account_no_masked. "
         "subscriber_no_masked links to main_dbt.MCP_SUBSCRIBERS. "
         "account_type: 0=Unbilled, 1=Billed, 2=Non-Statement Prepaid. "
@@ -40,6 +51,8 @@ mcp = FastMCP(
     ),
 )
 
+# ── Database ───────────────────────────────────────────────────────────────────
+ 
 DB_CONFIG = {
     "dbname":   os.getenv("CUST_BILLING_DBT_DB", "cust_billing_dbt"),
     "host":     os.getenv("DB_HOST", "localhost"),
@@ -47,20 +60,107 @@ DB_CONFIG = {
     "user":     os.getenv("DB_USER", "myuser"),
     "password": os.getenv("DB_PASSWORD", "mypassword"),
 }
-
-
+ 
+ 
 def get_conn():
     return psycopg2.connect(**DB_CONFIG)
-
-
+ 
+ 
 def query(sql: str, params=None) -> list[dict]:
     with get_conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute(sql, params)
             return [dict(r) for r in cur.fetchall()]
-
-
+ 
+ 
 ALLOWED_STATEMENTS = ("select", "with")
+ 
+# Labels for MCP_SUBSCRIBERS.current_state
+STATE_LABELS = {
+    2:  "Active",
+    1:  "Disconnection Requested",
+    7:  "Barred",
+    50: "Suspended",
+    51: "Suspended (overdue)",
+    59: "Pre-disconnect",
+    60: "Disconnected (closed)",
+}
+ 
+ 
+# ── FDW Setup ──────────────────────────────────────────────────────────────────
+ 
+def setup_remote_subscribers_fdw():
+    """
+    One-time setup: creates the FDW foreign table REMOTE_MCP_SUBSCRIBERS
+    in cust_billing_dbt pointing to main_dbt.MCP_SUBSCRIBERS.
+    Safe to run multiple times — all statements are idempotent.
+    """
+    db_user     = os.getenv("DB_USER", "myuser")
+    db_password = os.getenv("DB_PASSWORD", "mypassword")
+ 
+    ddl_statements = [
+        "CREATE EXTENSION IF NOT EXISTS postgres_fdw",
+ 
+        """
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_foreign_server WHERE srvname = 'remote_mcp_server'
+            ) THEN
+                CREATE SERVER remote_mcp_server
+                FOREIGN DATA WRAPPER postgres_fdw
+                OPTIONS (host 'localhost', dbname 'main_dbt', port '5432');
+            END IF;
+        END$$
+        """,
+ 
+        f"""
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_user_mappings
+                WHERE srvname = 'remote_mcp_server'
+                  AND usename = current_user
+            ) THEN
+                CREATE USER MAPPING FOR CURRENT_USER
+                SERVER remote_mcp_server
+                OPTIONS (user '{db_user}', password '{db_password}');
+            END IF;
+        END$$
+        """,
+ 
+        """
+        CREATE FOREIGN TABLE IF NOT EXISTS REMOTE_MCP_SUBSCRIBERS (
+            account_no_masked       VARCHAR(30),
+            subscriber_no_masked    VARCHAR(30),
+            external_no_masked      VARCHAR(30),
+            offer_value             VARCHAR(240),
+            last_trans_date         DATE,
+            core_balance            NUMERIC(22,8),
+            acct_expire_date        DATE,
+            current_state           INTEGER,
+            creation_date           DATE,
+            date_enter_active       DATE,
+            payment_mode1           INTEGER
+        )
+        SERVER remote_mcp_server
+        OPTIONS (schema_name 'public', table_name 'mcp_subscribers')
+        """,
+    ]
+ 
+    conn = psycopg2.connect(**DB_CONFIG)
+    try:
+        with conn.cursor() as cur:
+            for stmt in ddl_statements:
+                cur.execute(stmt)
+        conn.commit()
+        print("[FDW] REMOTE_MCP_SUBSCRIBERS ready.")
+    finally:
+        conn.close()
+ 
+ 
+# Run once at server startup
+setup_remote_subscribers_fdw()
 
 
 # ── Raw SQL ────────────────────────────────────────────────────────────────────
@@ -76,7 +176,7 @@ def execute_sql(sql: str, role: str = "blocked") -> str:
     admin/internal: unrestricted. finance: aggregate-only, no personal identifiers, no single-account WHERE.
     sales/customer: NOT allowed — return error immediately.
 
-    Tables: MCP_CUSTOMER, MCP_CUST_COLL, MCP_INVOICES, MCP_PAYMENT, MCP_RCHG, MCP_OFFER_CHARGE, mcp_cdr_details
+    Tables: MCP_CUSTOMER, MCP_CUST_COLL, MCP_INVOICES, MCP_PAYMENT, MCP_RCHG, MCP_OFFER_CHARGE, mcp_cdr_details, mcp_churn_predictions
     Join key: account_no_masked
     """
     role = role.lower().strip()
@@ -1360,6 +1460,363 @@ def get_revenue_by_product_trend(months: int = 6) -> str:
         "note": "Monthly bucket uses create_date (charge record creation), not from_date (offer period start).",
     }, default=str)
 
+# ── Churn Tools ────────────────────────────────────────────────────────────────
+ 
+@mcp.tool
+def get_churn_summary() -> str:
+    """
+    Overall churn prediction summary from the ML model output.
+    Returns total subscribers scored, predicted churn count, churn rate,
+    and a breakdown by prediction source (model vs churned_state).
+    Use for 'churn rate', 'how many customers will churn',
+    'churn prediction summary', 'predicted churn count'.
+    Source: mcp_churn_predictions (output of the churn ML pipeline).
+    """
+    sql = """
+        SELECT
+            COUNT(*)                                                         AS total_subscribers,
+            COUNT(*) FILTER (WHERE prediction_source = 'model')             AS active_scored,
+            COUNT(*) FILTER (WHERE prediction_source = 'churned_state')     AS already_churned,
+            COUNT(*) FILTER (WHERE prediction = 1)                          AS predicted_churn,
+            COUNT(*) FILTER (WHERE prediction = 0)                          AS predicted_retain,
+            ROUND(
+                COUNT(*) FILTER (WHERE prediction = 1) * 100.0
+                / NULLIF(COUNT(*) FILTER (WHERE prediction_source = 'model'), 0),
+            2)                                                              AS model_churn_rate_pct,
+            ROUND(AVG(prediction_proba) FILTER (WHERE prediction_source = 'model'), 4)
+                                                                            AS avg_churn_proba,
+            ROUND(
+                AVG(prediction_proba) FILTER (
+                    WHERE prediction = 1 AND prediction_source = 'model'
+                ), 4
+            )                                                               AS avg_proba_churners,
+            ROUND(
+                AVG(prediction_proba) FILTER (
+                    WHERE prediction = 0 AND prediction_source = 'model'
+                ), 4
+            )                                                               AS avg_proba_retained
+        FROM mcp_churn_predictions
+    """
+    rows = query(sql)
+    return json.dumps(rows[0] if rows else {}, default=str)
+ 
+ 
+@mcp.tool
+def get_churn_rate_by_month(months: int = 6) -> str:
+    """
+    Monthly churn rate for the last N months using MCP_SUBSCRIBERS date columns.
+ 
+    Formula:
+      churn_rate (month M) = subscribers whose last_trans_date fell in month M
+                             AND current_state != 2 (not active)
+                             ÷ active base at start of month M × 100
+ 
+    Active base at month M = subscribers whose date_enter_active < start of M
+                             AND last_trans_date >= start of M (still transacting)
+ 
+    Also returns:
+      - current_state breakdown with labels
+      - ML model predicted churn rate for currently active subscribers
+ 
+    Use for 'churn rate this month', 'monthly churn rate', 'churn trend',
+    'how many churned in March', 'which month had highest churn'.
+ 
+    Sources:
+      REMOTE_MCP_SUBSCRIBERS (FDW → main_dbt.MCP_SUBSCRIBERS) for dates.
+      mcp_churn_predictions (local) for ML model output.
+    """
+    sql = """
+        WITH month_series AS (
+            SELECT generate_series(
+                DATE_TRUNC('month', CURRENT_DATE) - ((%s - 1) || ' months')::INTERVAL,
+                DATE_TRUNC('month', CURRENT_DATE),
+                '1 month'::INTERVAL
+            ) AS month
+        ),
+        sub AS (
+            SELECT subscriber_no_masked, current_state,
+                   last_trans_date, date_enter_active
+            FROM REMOTE_MCP_SUBSCRIBERS
+            WHERE current_state != 60
+        ),
+        churned_per_month AS (
+            SELECT
+                DATE_TRUNC('month', last_trans_date) AS month,
+                COUNT(DISTINCT subscriber_no_masked) AS churned_count
+            FROM sub
+            WHERE current_state != 2
+              AND last_trans_date IS NOT NULL
+              AND last_trans_date >= DATE_TRUNC('month', CURRENT_DATE)
+                  - ((%s - 1) || ' months')::INTERVAL
+            GROUP BY DATE_TRUNC('month', last_trans_date)
+        ),
+        active_base_per_month AS (
+            SELECT
+                m.month,
+                COUNT(DISTINCT s.subscriber_no_masked) AS active_base
+            FROM month_series m
+            JOIN sub s
+              ON s.date_enter_active <  m.month + INTERVAL '1 month'
+             AND (s.last_trans_date  >= m.month OR s.last_trans_date IS NULL)
+            GROUP BY m.month
+        )
+        SELECT
+            TO_CHAR(m.month, 'YYYY-MM')                       AS month,
+            COALESCE(ab.active_base,   0)                     AS active_base,
+            COALESCE(cp.churned_count, 0)                     AS churned_count,
+            ROUND(
+                COALESCE(cp.churned_count, 0) * 100.0
+                / NULLIF(COALESCE(ab.active_base, 0), 0),
+            2)                                                AS churn_rate_pct
+        FROM month_series m
+        LEFT JOIN churned_per_month     cp ON cp.month = m.month
+        LEFT JOIN active_base_per_month ab ON ab.month = m.month
+        ORDER BY m.month
+    """
+    monthly_rows = query(sql, [months, months])
+ 
+    sql_states = """
+        SELECT
+            current_state,
+            COUNT(*)                                                         AS subscriber_count,
+            ROUND(COUNT(*) * 100.0 / NULLIF(SUM(COUNT(*)) OVER (), 0), 2)   AS pct_of_total
+        FROM mcp_churn_predictions
+        GROUP BY current_state
+        ORDER BY subscriber_count DESC
+    """
+    state_rows = query(sql_states)
+ 
+    sql_model = """
+        SELECT
+            COUNT(*)                                        AS active_scored,
+            COUNT(*) FILTER (WHERE prediction = 1)         AS predicted_churn,
+            COUNT(*) FILTER (WHERE prediction = 0)         AS predicted_retain,
+            ROUND(
+                COUNT(*) FILTER (WHERE prediction = 1) * 100.0
+                / NULLIF(COUNT(*), 0),
+            2)                                             AS predicted_churn_rate_pct,
+            ROUND(AVG(prediction_proba), 4)                AS avg_churn_probability
+        FROM mcp_churn_predictions
+        WHERE prediction_source = 'model'
+    """
+    model_row = query(sql_model)
+ 
+    for row in state_rows:
+        row["state_label"] = STATE_LABELS.get(int(row["current_state"]), "Unknown")
+ 
+    return json.dumps({
+        "period_months":              months,
+        "monthly_churn_rate":         monthly_rows,
+        "subscriber_state_breakdown": state_rows,
+        "ml_predicted_churn":         model_row[0] if model_row else {},
+        "notes": {
+            "churn_event":    "last_trans_date in that month AND current_state != 2.",
+            "active_base":    "date_enter_active < month start AND last_trans_date >= month start.",
+            "churn_rate_pct": "churned_count / active_base × 100 per month.",
+            "ml_prediction":  "Forward-looking predicted churn rate from ML model for current_state=2 subscribers.",
+            "source_dates":   "main_dbt.MCP_SUBSCRIBERS via REMOTE_MCP_SUBSCRIBERS FDW.",
+            "state_labels":   STATE_LABELS,
+        },
+    }, default=str)
+ 
+ 
+@mcp.tool
+def get_high_risk_churners(
+    limit: int = 50,
+    min_proba: float = 0.7,
+) -> str:
+    """
+    Active subscribers with the highest predicted churn probability.
+    Joins mcp_churn_predictions with MCP_CUSTOMER for account profile
+    and includes billing signals (unpaid invoices, collection flag).
+    Use for 'who is most likely to churn', 'high churn risk subscribers',
+    'top churners', 'churn risk list', 'retention target list'.
+ 
+    min_proba : minimum churn probability threshold (default 0.7 = 70%+ risk).
+    limit     : max rows returned (default 50).
+    """
+    sql = """
+        SELECT
+            p.subscriber_no_masked,
+            p.account_no_masked,
+            ROUND(p.prediction_proba, 4)                     AS churn_probability,
+            CASE
+                WHEN p.prediction_proba >= 0.9 THEN 'critical'
+                WHEN p.prediction_proba >= 0.7 THEN 'high'
+                WHEN p.prediction_proba >= 0.5 THEN 'medium'
+                ELSE 'low'
+            END                                              AS risk_label,
+            p.is_new_subscriber,
+            p.is_mid_tenure,
+            p.is_long_tenure,
+            p.log_tenure_days,
+            p.expires_within_90d,
+            p.log_days_to_expiry,
+            c.account_status,
+            c.account_type,
+            c.collection_indicator,
+            c.date_created,
+            COALESCE(inv.unpaid_invoices,    0)              AS unpaid_invoices,
+            COALESCE(inv.outstanding_balance, 0)             AS outstanding_balance,
+            COALESCE(coll.in_collections,    0)              AS in_collections
+        FROM mcp_churn_predictions p
+        LEFT JOIN MCP_CUSTOMER c
+               ON c.account_no_masked = p.account_no_masked
+        LEFT JOIN (
+            SELECT
+                account_no_masked,
+                COUNT(*)                                 AS unpaid_invoices,
+                ROUND(SUM(balance_due)::NUMERIC, 2)      AS outstanding_balance
+            FROM MCP_INVOICES
+            WHERE balance_due > 0
+            GROUP BY account_no_masked
+        ) inv  ON inv.account_no_masked  = p.account_no_masked
+        LEFT JOIN (
+            SELECT
+                account_no_masked,
+                COUNT(*) AS in_collections
+            FROM MCP_CUST_COLL
+            WHERE cured_date IS NULL
+            GROUP BY account_no_masked
+        ) coll ON coll.account_no_masked = p.account_no_masked
+        WHERE p.prediction_source = 'model'
+          AND p.prediction_proba  >= %s
+        ORDER BY p.prediction_proba DESC
+        LIMIT %s
+    """
+    rows = query(sql, [min_proba, limit])
+    return json.dumps({
+        "min_proba_threshold":   min_proba,
+        "returned_count":        len(rows),
+        "high_risk_subscribers": rows,
+        "note": (
+            "Sorted by churn_probability descending. "
+            "collection_indicator=1 and unpaid_invoices>0 are strong compounding churn signals. "
+            "Use this list for targeted retention campaigns."
+        ),
+    }, default=str)
+ 
+ 
+@mcp.tool
+def get_churn_by_tenure_segment() -> str:
+    """
+    Churn rate and average churn probability broken down by tenure segment
+    (new <90 days, mid 90–730 days, long >730 days).
+    Shows which tenure group is most at risk of churning.
+    Use for 'churn by tenure', 'new vs long-term subscriber churn',
+    'which subscribers churn most', 'tenure segment churn analysis'.
+    Source: mcp_churn_predictions (model predictions only).
+    """
+    sql = """
+        SELECT
+            CASE
+                WHEN is_new_subscriber = TRUE THEN 'new_subscriber (<90d)'
+                WHEN is_mid_tenure     = TRUE THEN 'mid_tenure (90–730d)'
+                WHEN is_long_tenure    = TRUE THEN 'long_tenure (>730d)'
+                ELSE 'unknown'
+            END                                                   AS tenure_segment,
+            COUNT(*)                                              AS total,
+            COUNT(*) FILTER (WHERE prediction = 1)               AS predicted_churn,
+            COUNT(*) FILTER (WHERE prediction = 0)               AS predicted_retain,
+            ROUND(
+                COUNT(*) FILTER (WHERE prediction = 1) * 100.0
+                / NULLIF(COUNT(*), 0),
+            2)                                                   AS churn_rate_pct,
+            ROUND(AVG(prediction_proba), 4)                      AS avg_churn_probability,
+            ROUND(AVG(prediction_proba) FILTER (WHERE prediction = 1), 4)
+                                                                 AS avg_proba_churners
+        FROM mcp_churn_predictions
+        WHERE prediction_source = 'model'
+        GROUP BY tenure_segment
+        ORDER BY churn_rate_pct DESC
+    """
+    rows = query(sql)
+    return json.dumps({
+        "tenure_churn_breakdown": rows,
+        "note": (
+            "Tenure segments from DATE_ENTER_ACTIVE vs reference date (2026-03-30). "
+            "new_subscriber <90 days, mid_tenure 90–730 days, long_tenure >730 days."
+        ),
+    }, default=str)
+ 
+ 
+@mcp.tool
+def get_churn_revenue_impact() -> str:
+    """
+    Financial impact of predicted churn: revenue at risk from subscribers
+    predicted to churn (prediction=1), broken down by billing signals.
+    Joins mcp_churn_predictions with MCP_INVOICES, MCP_RCHG, MCP_OFFER_CHARGE.
+    Use for 'churn revenue impact', 'revenue at risk',
+    'how much revenue will we lose from churn', 'financial impact of churn'.
+    """
+    sql = """
+        WITH churners AS (
+            SELECT account_no_masked, subscriber_no_masked, prediction_proba
+            FROM mcp_churn_predictions
+            WHERE prediction = 1 AND prediction_source = 'model'
+        ),
+        invoice_impact AS (
+            SELECT
+                SUM(i.total_due)                       AS total_billed,
+                SUM(i.balance_due)                     AS total_outstanding,
+                COUNT(DISTINCT i.account_no_masked)    AS accounts_with_invoices
+            FROM MCP_INVOICES i
+            WHERE i.account_no_masked IN (SELECT account_no_masked FROM churners)
+        ),
+        recharge_impact AS (
+            SELECT
+                ROUND(SUM(r.face_value)::NUMERIC, 2)   AS total_recharged,
+                COUNT(DISTINCT r.account_no_masked)    AS accounts_with_recharge
+            FROM MCP_RCHG r
+            WHERE r.account_no_masked IN (SELECT account_no_masked FROM churners)
+        ),
+        offer_impact AS (
+            SELECT
+                ROUND(SUM(o.amount)::NUMERIC, 2)                            AS total_offer_charges,
+                COUNT(DISTINCT o.offer_inst_id) FILTER (WHERE o.inactive_dt IS NULL)
+                                                                            AS active_offers_at_risk
+            FROM MCP_OFFER_CHARGE o
+            WHERE o.account_no_masked IN (SELECT account_no_masked FROM churners)
+        )
+        SELECT
+            (SELECT COUNT(*)               FROM churners)                        AS total_predicted_churners,
+            ROUND((SELECT total_billed     FROM invoice_impact)::NUMERIC, 2)    AS invoice_revenue_at_risk,
+            ROUND((SELECT total_outstanding FROM invoice_impact)::NUMERIC, 2)   AS outstanding_at_risk,
+            (SELECT total_recharged        FROM recharge_impact)                AS recharge_revenue_at_risk,
+            (SELECT total_offer_charges    FROM offer_impact)                   AS offer_charge_revenue_at_risk,
+            (SELECT active_offers_at_risk  FROM offer_impact)                   AS active_offers_at_risk,
+            (SELECT accounts_with_invoices FROM invoice_impact)                 AS postpaid_churners,
+            (SELECT accounts_with_recharge FROM recharge_impact)                AS prepaid_churners
+    """
+    summary = query(sql)
+ 
+    sql_bands = """
+        SELECT
+            CASE
+                WHEN prediction_proba >= 0.9 THEN 'critical (>=90%)'
+                WHEN prediction_proba >= 0.7 THEN 'high (70–90%)'
+                WHEN prediction_proba >= 0.5 THEN 'medium (50–70%)'
+            END                              AS risk_band,
+            COUNT(*)                         AS churner_count,
+            ROUND(AVG(prediction_proba), 4)  AS avg_proba
+        FROM mcp_churn_predictions
+        WHERE prediction = 1 AND prediction_source = 'model'
+        GROUP BY risk_band
+        ORDER BY avg_proba DESC
+    """
+    bands = query(sql_bands)
+ 
+    return json.dumps({
+        "revenue_impact":        summary[0] if summary else {},
+        "churners_by_risk_band": bands,
+        "note": (
+            "invoice_revenue_at_risk: total billed to predicted churners (postpaid). "
+            "recharge_revenue_at_risk: total recharge history of predicted churners (prepaid). "
+            "active_offers_at_risk: currently active plans held by predicted churners. "
+            "These are historical figures — actual forward loss depends on retention success."
+        ),
+    }, default=str)
+ 
 
 # ── Resources ──────────────────────────────────────────────────────────────────
 
@@ -1417,7 +1874,23 @@ def schema() -> str:
                 "columns": ["account_no_masked", "subscriber_no_masked", "trans_dt", "rate_dt",
                             "rated_units", "charged_amount", "calltypeid", "calltype"],
                 "notes": "Table name is lowercase. charged_amount is usage revenue per CDR record."
-            }
+            },
+            "mcp_churn_predictions": {
+                "columns": [
+                    "subscriber_no_masked", "account_no_masked",
+                    "prediction", "prediction_proba", "prediction_source",
+                    "current_state", "is_new_subscriber", "is_mid_tenure",
+                    "is_long_tenure", "log_tenure_days",
+                    "expires_within_90d", "log_days_to_expiry",
+                ],
+                "notes": (
+                    "ML churn model output. prediction=1 means predicted to churn. "
+                    "prediction_proba is the churn probability (0–1). "
+                    "prediction_source='model' = active subscribers scored by ML; "
+                    "prediction_source='churned_state' = already churned "
+                    "(current_state != 2)."
+                ),
+            },
         }
     }, indent=2)
 
@@ -1519,12 +1992,26 @@ Keep it under 200 words. Use numbers, not vague language."""
 
 
 @mcp.prompt
-def customer_360_report(account_no_masked: int, billing: str, subscriber: str, inventory: str) -> str:
+def customer_360_report(
+    account_no_masked: int,
+    billing: str,
+    subscriber: str,
+    inventory: str,
+    churn: str = "",
+) -> str:
     """Format Customer 360 data into a unified profile."""
-    account_no_masked = str(account_no_masked).strip() if account_no_masked else None
+    acct = str(account_no_masked).strip() if account_no_masked else None
+
+    churn_data_block = f"\nChurn Prediction Data (mcp_churn_predictions):\n{churn}\n" if churn else ""
+
+    churn_section = """
+**Churn Risk** — churn probability, risk label (low/medium/high/critical), \
+prediction source, tenure segment, expires within 90 days flag
+""" if churn else ""
+
     return f"""You are a customer relationship analyst preparing a 360-degree account profile.
 
-Account: {account_no_masked}
+Account: {acct}
 
 Billing Data (cust_billing_dbt):
 {billing}
@@ -1533,8 +2020,7 @@ Subscriber Data (main_dbt):
 {subscriber}
 
 Inventory/SIM Data (ctlg_dbt):
-{inventory}
-
+{inventory}{churn_data_block}
 Present a unified Customer 360 profile:
 
 **Account Profile** — name/company, account status, account type, date created
@@ -1545,8 +2031,7 @@ Present a unified Customer 360 profile:
 
 **SIM/Inventory** — external number, inventory state, status display value
 
-**Risk Signals** — unpaid invoices, collection flag, low or expired balance, inactive inventory
-
+**Risk Signals** — unpaid invoices, collection flag, low or expired balance, inactive inventory{churn_section}
 Be factual and structured. Format numbers clearly."""
 
 
