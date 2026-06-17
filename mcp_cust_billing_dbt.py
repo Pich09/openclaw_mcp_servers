@@ -1474,28 +1474,61 @@ def get_churn_summary() -> str:
     """
     sql = """
         SELECT
-            COUNT(*)                                                         AS total_subscribers,
-            COUNT(*) FILTER (WHERE prediction_source = 'model')             AS active_scored,
-            COUNT(*) FILTER (WHERE prediction_source = 'churned_state')     AS already_churned,
-            COUNT(*) FILTER (WHERE prediction = 1)                          AS predicted_churn,
-            COUNT(*) FILTER (WHERE prediction = 0)                          AS predicted_retain,
+            COUNT(*) AS total_subscribers,
+            
+            -- model-only population
+            COUNT(*) FILTER (
+                WHERE prediction_source = 'model'
+            ) AS active_scored,
+            
+            -- already churned
+            COUNT(*) FILTER (
+                WHERE prediction_source = 'churned_state'
+            ) AS already_churned,
+
+            -- predicted churn (ONLY from model)
+            COUNT(*) FILTER (
+                WHERE prediction_source = 'model' AND prediction = 1
+            ) AS predicted_churn,
+
+            -- predicted retain (ONLY from model)
+            COUNT(*) FILTER (
+                WHERE prediction_source = 'model' AND prediction = 0
+            ) AS predicted_retain,
+
+            -- ✅ overall churn rate (real + predicted)
             ROUND(
-                COUNT(*) FILTER (WHERE prediction = 1) * 100.0
-                / NULLIF(COUNT(*) FILTER (WHERE prediction_source = 'model'), 0),
-            2)                                                              AS model_churn_rate_pct,
-            ROUND(AVG(prediction_proba) FILTER (WHERE prediction_source = 'model'), 4)
-                                                                            AS avg_churn_proba,
+                COUNT(*) FILTER (
+                    WHERE prediction_source = 'churned_state'
+                    OR (prediction_source = 'model' AND prediction = 1)
+                ) * 100.0
+                / NULLIF(COUNT(*), 0),
+                2
+            ) AS overall_churn_rate_pct,
+
+            -- avg probabilities (model only)
             ROUND(
-                AVG(prediction_proba) FILTER (
-                    WHERE prediction = 1 AND prediction_source = 'model'
-                ), 4
-            )                                                               AS avg_proba_churners,
+                (AVG(prediction_proba) FILTER (
+                    WHERE prediction_source = 'model'
+                ))::numeric,
+                4
+            ) AS avg_churn_proba,
+
             ROUND(
-                AVG(prediction_proba) FILTER (
-                    WHERE prediction = 0 AND prediction_source = 'model'
-                ), 4
-            )                                                               AS avg_proba_retained
-        FROM mcp_churn_predictions
+                (AVG(prediction_proba) FILTER (
+                    WHERE prediction_source = 'model' AND prediction = 1
+                ))::numeric,
+                4
+            ) AS avg_proba_churners,
+
+            ROUND(
+                (AVG(prediction_proba) FILTER (
+                    WHERE prediction_source = 'model' AND prediction = 0
+                ))::numeric,
+                4
+            ) AS avg_proba_retained
+
+        FROM mcp_churn_predictions;
     """
     rows = query(sql)
     return json.dumps(rows[0] if rows else {}, default=str)
@@ -1535,7 +1568,7 @@ def get_churn_rate_by_month(months: int = 6) -> str:
         ),
         sub AS (
             SELECT subscriber_no_masked, current_state,
-                   last_trans_date, date_enter_active
+                last_trans_date, date_enter_active
             FROM REMOTE_MCP_SUBSCRIBERS
             WHERE current_state != 60
         ),
@@ -1544,10 +1577,10 @@ def get_churn_rate_by_month(months: int = 6) -> str:
                 DATE_TRUNC('month', last_trans_date) AS month,
                 COUNT(DISTINCT subscriber_no_masked) AS churned_count
             FROM sub
-            WHERE current_state != 2
-              AND last_trans_date IS NOT NULL
-              AND last_trans_date >= DATE_TRUNC('month', CURRENT_DATE)
-                  - ((%s - 1) || ' months')::INTERVAL
+            WHERE current_state != 2   -- ⚠ verify this is correct
+            AND last_trans_date IS NOT NULL
+            AND last_trans_date >= DATE_TRUNC('month', CURRENT_DATE)
+                - ((%s - 1) || ' months')::INTERVAL
             GROUP BY DATE_TRUNC('month', last_trans_date)
         ),
         active_base_per_month AS (
@@ -1556,22 +1589,23 @@ def get_churn_rate_by_month(months: int = 6) -> str:
                 COUNT(DISTINCT s.subscriber_no_masked) AS active_base
             FROM month_series m
             JOIN sub s
-              ON s.date_enter_active <  m.month + INTERVAL '1 month'
-             AND (s.last_trans_date  >= m.month OR s.last_trans_date IS NULL)
+            ON s.date_enter_active < m.month + INTERVAL '1 month'
+            AND (s.last_trans_date >= m.month OR s.last_trans_date IS NULL)
             GROUP BY m.month
         )
         SELECT
-            TO_CHAR(m.month, 'YYYY-MM')                       AS month,
-            COALESCE(ab.active_base,   0)                     AS active_base,
-            COALESCE(cp.churned_count, 0)                     AS churned_count,
+            TO_CHAR(m.month, 'YYYY-MM') AS month,
+            COALESCE(ab.active_base, 0) AS active_base,
+            COALESCE(cp.churned_count, 0) AS churned_count,
             ROUND(
                 COALESCE(cp.churned_count, 0) * 100.0
                 / NULLIF(COALESCE(ab.active_base, 0), 0),
-            2)                                                AS churn_rate_pct
+                2
+            ) AS churn_rate_pct
         FROM month_series m
-        LEFT JOIN churned_per_month     cp ON cp.month = m.month
+        LEFT JOIN churned_per_month cp ON cp.month = m.month
         LEFT JOIN active_base_per_month ab ON ab.month = m.month
-        ORDER BY m.month
+        ORDER BY m.month;
     """
     monthly_rows = query(sql, [months, months])
  
@@ -1588,16 +1622,36 @@ def get_churn_rate_by_month(months: int = 6) -> str:
  
     sql_model = """
         SELECT
-            COUNT(*)                                        AS active_scored,
-            COUNT(*) FILTER (WHERE prediction = 1)         AS predicted_churn,
-            COUNT(*) FILTER (WHERE prediction = 0)         AS predicted_retain,
+            COUNT(*) AS total_population,
+
+            COUNT(*) FILTER (
+                WHERE prediction_source = 'model'
+            ) AS active_scored,
+
+            COUNT(*) FILTER (
+                WHERE prediction_source = 'churned_state'
+            ) AS already_churned,
+
+            COUNT(*) FILTER (
+                WHERE prediction_source = 'model' AND prediction = 1
+            ) AS predicted_churn,
+
+            -- ✅ total churn = real + predicted
+            COUNT(*) FILTER (
+                WHERE prediction_source = 'churned_state'
+                OR (prediction_source = 'model' AND prediction = 1)
+            ) AS total_churn,
+
             ROUND(
-                COUNT(*) FILTER (WHERE prediction = 1) * 100.0
+                COUNT(*) FILTER (
+                    WHERE prediction_source = 'churned_state'
+                    OR (prediction_source = 'model' AND prediction = 1)
+                ) * 100.0
                 / NULLIF(COUNT(*), 0),
-            2)                                             AS predicted_churn_rate_pct,
-            ROUND(AVG(prediction_proba), 4)                AS avg_churn_probability
-        FROM mcp_churn_predictions
-        WHERE prediction_source = 'model'
+                2
+            ) AS overall_churn_rate_pct
+
+        FROM mcp_churn_predictions;
     """
     model_row = query(sql_model)
  
@@ -1639,38 +1693,49 @@ def get_high_risk_churners(
         SELECT
             p.subscriber_no_masked,
             p.account_no_masked,
-            ROUND(p.prediction_proba, 4)                     AS churn_probability,
+
+            ROUND(p.prediction_proba::numeric, 4) AS churn_probability,
+
             CASE
                 WHEN p.prediction_proba >= 0.9 THEN 'critical'
                 WHEN p.prediction_proba >= 0.7 THEN 'high'
                 WHEN p.prediction_proba >= 0.5 THEN 'medium'
                 ELSE 'low'
-            END                                              AS risk_label,
+            END AS risk_label,
+
             p.is_new_subscriber,
             p.is_mid_tenure,
             p.is_long_tenure,
             p.log_tenure_days,
+
             p.expires_within_90d,
             p.log_days_to_expiry,
+
             c.account_status,
             c.account_type,
             c.collection_indicator,
             c.date_created,
-            COALESCE(inv.unpaid_invoices,    0)              AS unpaid_invoices,
-            COALESCE(inv.outstanding_balance, 0)             AS outstanding_balance,
-            COALESCE(coll.in_collections,    0)              AS in_collections
+
+            COALESCE(inv.unpaid_invoices, 0) AS unpaid_invoices,
+            COALESCE(inv.outstanding_balance, 0) AS outstanding_balance,
+            COALESCE(coll.in_collections, 0) AS in_collections
+
         FROM mcp_churn_predictions p
+
         LEFT JOIN MCP_CUSTOMER c
-               ON c.account_no_masked = p.account_no_masked
+            ON c.account_no_masked = p.account_no_masked::text
+
         LEFT JOIN (
             SELECT
                 account_no_masked,
-                COUNT(*)                                 AS unpaid_invoices,
-                ROUND(SUM(balance_due)::NUMERIC, 2)      AS outstanding_balance
+                COUNT(*) AS unpaid_invoices,
+                ROUND(SUM(balance_due)::NUMERIC, 2) AS outstanding_balance
             FROM MCP_INVOICES
             WHERE balance_due > 0
             GROUP BY account_no_masked
-        ) inv  ON inv.account_no_masked  = p.account_no_masked
+        ) inv
+            ON inv.account_no_masked = p.account_no_masked::text
+
         LEFT JOIN (
             SELECT
                 account_no_masked,
@@ -1678,11 +1743,14 @@ def get_high_risk_churners(
             FROM MCP_CUST_COLL
             WHERE cured_date IS NULL
             GROUP BY account_no_masked
-        ) coll ON coll.account_no_masked = p.account_no_masked
+        ) coll
+            ON coll.account_no_masked = p.account_no_masked::text
+
         WHERE p.prediction_source = 'model'
-          AND p.prediction_proba  >= %s
+        AND p.prediction_proba  >= %s
+
         ORDER BY p.prediction_proba DESC
-        LIMIT %s
+        LIMIT %s;
     """
     rows = query(sql, [min_proba, limit])
     return json.dumps({
@@ -1714,21 +1782,35 @@ def get_churn_by_tenure_segment() -> str:
                 WHEN is_mid_tenure     = TRUE THEN 'mid_tenure (90–730d)'
                 WHEN is_long_tenure    = TRUE THEN 'long_tenure (>730d)'
                 ELSE 'unknown'
-            END                                                   AS tenure_segment,
-            COUNT(*)                                              AS total,
-            COUNT(*) FILTER (WHERE prediction = 1)               AS predicted_churn,
-            COUNT(*) FILTER (WHERE prediction = 0)               AS predicted_retain,
+            END AS tenure_segment,
+
+            COUNT(*) AS total,
+
+            COUNT(*) FILTER (WHERE prediction = 1) AS predicted_churn,
+
+            COUNT(*) FILTER (WHERE prediction = 0) AS predicted_retain,
+
             ROUND(
                 COUNT(*) FILTER (WHERE prediction = 1) * 100.0
                 / NULLIF(COUNT(*), 0),
-            2)                                                   AS churn_rate_pct,
-            ROUND(AVG(prediction_proba), 4)                      AS avg_churn_probability,
-            ROUND(AVG(prediction_proba) FILTER (WHERE prediction = 1), 4)
-                                                                 AS avg_proba_churners
+                2
+            ) AS churn_rate_pct,
+
+            ROUND(
+                (AVG(prediction_proba))::numeric,
+                4
+            ) AS avg_churn_probability,
+
+            ROUND(
+                (AVG(prediction_proba) FILTER (WHERE prediction = 1))::numeric,
+                4
+            ) AS avg_proba_churners
+
         FROM mcp_churn_predictions
-        WHERE prediction_source = 'model'
+
         GROUP BY tenure_segment
-        ORDER BY churn_rate_pct DESC
+
+        ORDER BY churn_rate_pct DESC;
     """
     rows = query(sql)
     return json.dumps({
@@ -1751,42 +1833,63 @@ def get_churn_revenue_impact() -> str:
     """
     sql = """
         WITH churners AS (
-            SELECT account_no_masked, subscriber_no_masked, prediction_proba
+            SELECT account_no_masked
             FROM mcp_churn_predictions
-            WHERE prediction = 1 AND prediction_source = 'model'
+            WHERE prediction = 1
         ),
+
         invoice_impact AS (
             SELECT
-                SUM(i.total_due)                       AS total_billed,
-                SUM(i.balance_due)                     AS total_outstanding,
-                COUNT(DISTINCT i.account_no_masked)    AS accounts_with_invoices
+                SUM(i.total_due) AS total_billed,
+                SUM(i.balance_due) AS total_outstanding,
+                COUNT(DISTINCT i.account_no_masked) AS accounts_with_invoices
             FROM MCP_INVOICES i
-            WHERE i.account_no_masked IN (SELECT account_no_masked FROM churners)
+            JOIN churners c
+            ON i.account_no_masked::text = c.account_no_masked::text
         ),
+
         recharge_impact AS (
             SELECT
-                ROUND(SUM(r.face_value)::NUMERIC, 2)   AS total_recharged,
-                COUNT(DISTINCT r.account_no_masked)    AS accounts_with_recharge
+                SUM(r.face_value) AS total_recharged,
+                COUNT(DISTINCT r.account_no_masked) AS accounts_with_recharge
             FROM MCP_RCHG r
-            WHERE r.account_no_masked IN (SELECT account_no_masked FROM churners)
+            JOIN churners c
+            ON r.account_no_masked::text = c.account_no_masked::text
         ),
+
         offer_impact AS (
             SELECT
-                ROUND(SUM(o.amount)::NUMERIC, 2)                            AS total_offer_charges,
+                SUM(o.amount) AS total_offer_charges,
                 COUNT(DISTINCT o.offer_inst_id) FILTER (WHERE o.inactive_dt IS NULL)
-                                                                            AS active_offers_at_risk
+                    AS active_offers_at_risk
             FROM MCP_OFFER_CHARGE o
-            WHERE o.account_no_masked IN (SELECT account_no_masked FROM churners)
+            JOIN churners c
+            ON o.account_no_masked::text = c.account_no_masked::text
         )
+
         SELECT
-            (SELECT COUNT(*)               FROM churners)                        AS total_predicted_churners,
-            ROUND((SELECT total_billed     FROM invoice_impact)::NUMERIC, 2)    AS invoice_revenue_at_risk,
-            ROUND((SELECT total_outstanding FROM invoice_impact)::NUMERIC, 2)   AS outstanding_at_risk,
-            (SELECT total_recharged        FROM recharge_impact)                AS recharge_revenue_at_risk,
-            (SELECT total_offer_charges    FROM offer_impact)                   AS offer_charge_revenue_at_risk,
-            (SELECT active_offers_at_risk  FROM offer_impact)                   AS active_offers_at_risk,
-            (SELECT accounts_with_invoices FROM invoice_impact)                 AS postpaid_churners,
-            (SELECT accounts_with_recharge FROM recharge_impact)                AS prepaid_churners
+            (SELECT COUNT(*) FROM churners) AS total_predicted_churners,
+
+            ROUND(COALESCE((SELECT total_billed FROM invoice_impact), 0)::numeric, 2)
+                AS invoice_revenue_at_risk,
+
+            ROUND(COALESCE((SELECT total_outstanding FROM invoice_impact), 0)::numeric, 2)
+                AS outstanding_at_risk,
+
+            ROUND(COALESCE((SELECT total_recharged FROM recharge_impact), 0)::numeric, 2)
+                AS recharge_revenue_at_risk,
+
+            ROUND(COALESCE((SELECT total_offer_charges FROM offer_impact), 0)::numeric, 2)
+                AS offer_charge_revenue_at_risk,
+
+            COALESCE((SELECT active_offers_at_risk FROM offer_impact), 0)
+                AS active_offers_at_risk,
+
+            COALESCE((SELECT accounts_with_invoices FROM invoice_impact), 0)
+                AS postpaid_churners,
+
+            COALESCE((SELECT accounts_with_recharge FROM recharge_impact), 0)
+                AS prepaid_churners;
     """
     summary = query(sql)
  
@@ -1796,13 +1899,22 @@ def get_churn_revenue_impact() -> str:
                 WHEN prediction_proba >= 0.9 THEN 'critical (>=90%)'
                 WHEN prediction_proba >= 0.7 THEN 'high (70–90%)'
                 WHEN prediction_proba >= 0.5 THEN 'medium (50–70%)'
-            END                              AS risk_band,
-            COUNT(*)                         AS churner_count,
-            ROUND(AVG(prediction_proba), 4)  AS avg_proba
+            END AS risk_band,
+
+            COUNT(*) AS churner_count,
+
+            ROUND(
+                AVG(prediction_proba)::numeric,
+                4
+            ) AS avg_proba
+
         FROM mcp_churn_predictions
-        WHERE prediction = 1 AND prediction_source = 'model'
+
+        WHERE prediction = 1
+
         GROUP BY risk_band
-        ORDER BY avg_proba DESC
+
+        ORDER BY avg_proba DESC;
     """
     bands = query(sql_bands)
  

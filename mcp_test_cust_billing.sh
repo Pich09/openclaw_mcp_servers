@@ -133,6 +133,26 @@ echo "Testing cdr_usage_trend..."
 mcporter call --http-url $BASE_URL --allow-http get_revenue_by_product_trend months=3
 
 # -------------------------
+# CHURN (NEW ML TOOLS)
+# -------------------------
+echo "Testing churn-related tools..."
+
+echo "Testing get_churn_summary..."
+mcporter call --http-url $BASE_URL --allow-http get_churn_summary
+
+echo "Testing get_churn_rate_by_month..."
+mcporter call --http-url $BASE_URL --allow-http get_churn_rate_by_month months=6
+
+echo "Testing get_high_risk_churners..."
+mcporter call --http-url $BASE_URL --allow-http get_high_risk_churners limit=10 min_proba=0.7
+
+echo "Testing get_churn_by_tenure_segment..."
+mcporter call --http-url $BASE_URL --allow-http get_churn_by_tenure_segment
+
+echo "Testing get_churn_revenue_impact..."
+mcporter call --http-url $BASE_URL --allow-http get_churn_revenue_impact
+
+# -------------------------
 # SQL (SAFE TEST)
 # -------------------------
 echo "Testing execute_sql (safe test)..."
