@@ -152,6 +152,9 @@ mcporter call --http-url $BASE_URL --allow-http get_churn_by_tenure_segment
 echo "Testing get_churn_revenue_impact..."
 mcporter call --http-url $BASE_URL --allow-http get_churn_revenue_impact
 
+echo "Testing get_churn_reason_analysis..."
+mcporter call --http-url $BASE_URL --allow-http get_account_churn_prediction account_no_masked="$TEST_ACC"
+
 # -------------------------
 # SQL (SAFE TEST)
 # -------------------------

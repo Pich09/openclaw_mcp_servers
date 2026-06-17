@@ -1821,7 +1821,93 @@ def get_churn_by_tenure_segment() -> str:
         ),
     }, default=str)
  
- 
+@mcp.tool
+def get_account_churn_prediction(account_no_masked: int) -> str:
+    """
+    Get churn prediction and probability for a specific account.
+
+    Returns:
+      - prediction (0 = retain, 1 = churn)
+      - prediction_proba (0.0–1.0)
+      - risk_label (low, medium, high, critical)
+      - prediction_source (model / churned_state)
+      - tenure segment
+      - expiry risk indicators
+
+    Use for:
+      "Will this account churn?"
+      "Churn probability for account"
+      "Is this customer at risk?"
+    """
+
+    account_no_masked = str(account_no_masked).strip()
+
+    sql = """
+        SELECT
+            subscriber_no_masked,
+            account_no_masked,
+            prediction,
+            prediction_proba,
+            prediction_source,
+
+            CASE
+                WHEN prediction_proba >= 0.9 THEN 'critical'
+                WHEN prediction_proba >= 0.7 THEN 'high'
+                WHEN prediction_proba >= 0.5 THEN 'medium'
+                ELSE 'low'
+            END AS risk_label,
+
+            CASE
+                WHEN is_new_subscriber THEN 'new (<90d)'
+                WHEN is_mid_tenure THEN 'mid (90–730d)'
+                WHEN is_long_tenure THEN 'long (>730d)'
+                ELSE 'unknown'
+            END AS tenure_segment,
+
+            expires_within_90d,
+            ROUND(log_tenure_days::numeric, 2) AS log_tenure_days,
+            ROUND(log_days_to_expiry::numeric, 2) AS log_days_to_expiry
+
+        FROM mcp_churn_predictions
+        WHERE account_no_masked = %s
+    """
+
+    rows = query(sql, [account_no_masked])
+
+    if not rows:
+        return json.dumps({
+            "account_no_masked": account_no_masked,
+            "error": "No churn prediction found for this account"
+        })
+
+    # ✅ Aggregate if multiple subscribers under account
+    total = len(rows)
+    avg_proba = sum(float(r["prediction_proba"]) for r in rows) / total
+    churn_count = sum(1 for r in rows if r["prediction"] == 1)
+
+    overall_prediction = 1 if avg_proba >= 0.5 else 0
+
+    # ✅ Risk label based on aggregated probability
+    if avg_proba >= 0.9:
+        risk_label = "critical"
+    elif avg_proba >= 0.7:
+        risk_label = "high"
+    elif avg_proba >= 0.5:
+        risk_label = "medium"
+    else:
+        risk_label = "low"
+
+    return json.dumps({
+        "account_no_masked": account_no_masked,
+        "subscriber_count": total,
+        "predicted_churn_subscribers": churn_count,
+        "account_prediction": overall_prediction,
+        "account_churn_probability": round(avg_proba, 4),
+        "risk_label": risk_label,
+        "details": rows,
+        "note": "Account-level probability is averaged across all subscribers under this account."
+    }, default=str)
+    
 @mcp.tool
 def get_churn_revenue_impact() -> str:
     """
