@@ -228,6 +228,27 @@ def get_balance_summary() -> str:
     """
     return json.dumps(query(sql), default=str)
 
+@mcp.tool
+def get_balance_summary_prepaid_subscribers() -> str:
+    """
+    Summary of core_balance across all prepaid subscribers: total, average, min, max,
+    zero/low/expired counts. Use for deferred revenue and churn risk analysis.
+    """
+    sql = """
+        SELECT
+            COUNT(*)                                                    AS subscriber_count,
+            ROUND(SUM(core_balance)::numeric, 2)                       AS total_balance,
+            ROUND(AVG(core_balance)::numeric, 4)                       AS avg_balance,
+            ROUND(MIN(core_balance)::numeric, 4)                       AS min_balance,
+            ROUND(MAX(core_balance)::numeric, 4)                       AS max_balance,
+            COUNT(*) FILTER (WHERE core_balance <= 0)                  AS zero_balance_count,
+            COUNT(*) FILTER (WHERE core_balance > 0 AND core_balance < 1) AS critically_low_count,
+            COUNT(*) FILTER (WHERE acct_expire_date < CURRENT_DATE)    AS expired_balance_count
+        FROM MCP_SUBSCRIBERS
+		where payment_mode1 = 1;
+    """
+    return json.dumps(query(sql), default=str)
+
 
 @mcp.tool
 def get_low_balance_subscribers(threshold: float = 10.0, limit: int = 100) -> str:
