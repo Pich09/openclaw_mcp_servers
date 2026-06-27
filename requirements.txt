@@ -8,3 +8,4 @@ pandas
 httpx
 python-dotenv
 starlette
+python-telegram
